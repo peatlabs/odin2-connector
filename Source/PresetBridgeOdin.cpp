@@ -572,8 +572,21 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		macros.add("xy_y");
 		res->setProperty("macros", var(macros));
 	} else if (op == "current") {
-		if (!m_connector_current_id.empty())
+		if (!m_connector_current_id.empty()) {
 			res->setProperty("id", juce::String(m_connector_current_id));
+			// Spec 7.1: tell the host the rights of what is loaded now (the demo pack is restricted), so it can keep a protected sound's recipe away from outside services.
+			const int i = indexForId(juce::String(m_connector_current_id));
+			if (i >= 0) {
+				auto *rights = new DynamicObject();
+				if (isDemoRestricted(kConnectorCatalog[i].category)) {
+					rights->setProperty("level", "restricted");
+					rights->setProperty("pack", kDemoPack);
+				} else {
+					rights->setProperty("level", "free");
+				}
+				res->setProperty("rights", var(rights));
+			}
+		}
 	} else {
 		return juce::JSON::toString(errorResponse("unsupported", "unknown op: " + op), true).toStdString();
 	}
