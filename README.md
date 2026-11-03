@@ -1,3 +1,5 @@
+> **Experimental fork.** This branch adds an optional Preset Bridge connector (a way for the plugin to share its sound catalog with host apps). It is work in progress; the spec link is coming. Not an official release.
+
 |Master|Devel|
 |---|---|
 |[![Build Status](https://dev.azure.com/TheWaveWarden/odin2/_apis/build/status/TheWaveWarden.odin2?branchName=master)](https://dev.azure.com/TheWaveWarden/odin2/_build/latest?definitionId=1&branchName=master)|[![Build Status](https://dev.azure.com/TheWaveWarden/odin2/_apis/build/status/TheWaveWarden.odin2?branchName=devel)](https://dev.azure.com/TheWaveWarden/odin2/_build/latest?definitionId=1&branchName=devel)|
