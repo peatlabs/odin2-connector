@@ -213,6 +213,7 @@ var presetRecord(int index) {
 		rights->setProperty("level", "restricted");
 		rights->setProperty("pack", kDemoPack);
 		rights->setProperty("terms", "https://example.com/odin-demo-pack");
+		rights->setProperty("acquire", "https://example.com/odin-demo-pack/buy");
 		auto *pack = new DynamicObject();
 		pack->setProperty("id", kDemoPack);
 		pack->setProperty("name", "Demo Organ Pack (fake)");
@@ -422,6 +423,23 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		if (bridgeConfig().loadsPerMinute > 0)
 			limits->setProperty("loadsPerMinute", bridgeConfig().loadsPerMinute);
 		res->setProperty("limits", var(limits));
+		// DEMO ONLY (spec 7): the fake Organ pack states its rights and policy once, for every preset in it.
+		auto *packRights = new DynamicObject();
+		packRights->setProperty("level", "restricted");
+		packRights->setProperty("pack", kDemoPack);
+		packRights->setProperty("acquire", "https://example.com/odin-demo-pack/buy");
+		auto *packPolicy = new DynamicObject();
+		packPolicy->setProperty("ai", "deny");
+		packPolicy->setProperty("training", "deny");
+		packPolicy->setProperty("render", "ask");
+		auto *demoPack = new DynamicObject();
+		demoPack->setProperty("id", kDemoPack);
+		demoPack->setProperty("name", "Demo Organ Pack (fake)");
+		demoPack->setProperty("rights", var(packRights));
+		demoPack->setProperty("policy", var(packPolicy));
+		juce::Array<var> packs;
+		packs.add(var(demoPack));
+		res->setProperty("packs", var(packs));
 	} else if (op == "list") {
 		const int cursor = juce::jmax(0, (int)req["cursor"]);
 		const int limit = juce::jlimit(1, 500, req.hasProperty("limit") ? (int)req["limit"] : 500);
