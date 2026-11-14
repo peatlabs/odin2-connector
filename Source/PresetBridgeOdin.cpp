@@ -183,6 +183,12 @@ bool demoPackOwned() {
 	    .getChildFile("Application Support/Odin2/entitlements").getChildFile(kDemoPack).existsAsFile();
 }
 
+// DEMO authorization (spec 6): while this marker file exists, the plugin behaves like one whose licence has expired.
+bool demoNeedsAuthorization() {
+	return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+	    .getChildFile("Application Support/Odin2/needs-authorization").existsAsFile();
+}
+
 var errorResponse(const char *code, const juce::String &message, int retryAfterMs = 0) {
 	auto *err = new DynamicObject();
 	err->setProperty("code", code);
@@ -466,6 +472,12 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		const int i = indexForId(req["id"].toString());
 		if (i < 0)
 			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
+		if (demoNeedsAuthorization()) {
+			var err = errorResponse("needs_authorization", "open the plugin to authorize it");
+			if (auto *e = err["error"].getDynamicObject())
+				e->setProperty("reason", "expired");
+			return juce::JSON::toString(err, true).toStdString();
+		}
 		const bool isExport = (op == "exportState");
 		if (isExport && isDemoRestricted(kConnectorCatalog[i].category))
 			return juce::JSON::toString(errorResponse("denied", "this preset's policy does not allow capture"), true).toStdString();
