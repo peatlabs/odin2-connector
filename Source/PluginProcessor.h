@@ -65,6 +65,7 @@ public:
 	std::deque<ConnectorEvent> m_connector_events;
 	std::mutex m_connector_events_mutex;
 	long long m_connector_event_seq = 0;
+	bool m_connector_auth_needed = false;   // demo: last authorization state this instance reported (spec 6)
 
 	OdinAudioProcessor();
 	~OdinAudioProcessor();

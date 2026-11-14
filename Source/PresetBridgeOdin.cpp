@@ -397,8 +397,22 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 	if (!opAllowed(op))
 		return juce::JSON::toString(errorResponse("unsupported", "not offered at access level " + juce::String(presetbridge::accessName(bridgeConfig().access)) + ": " + op), true).toStdString();
 
+	// DEMO (spec 6): authorization is plugin-wide, so every instance reports a change in its own `events`; this instance notices the marker file appear or disappear.
+	const bool authNeededNow = demoNeedsAuthorization();
+	if (authNeededNow != m_connector_auth_needed) {
+		std::lock_guard<std::mutex> g(m_connector_events_mutex);
+		m_connector_events.push_back({++m_connector_event_seq, "authorizationChanged", "", authNeededNow ? "needed" : "ok"});
+		m_connector_auth_needed = authNeededNow;
+	}
+	auto authorizationState = [&]() {
+		auto *a = new DynamicObject();
+		a->setProperty("state", authNeededNow ? "needed" : "ok");
+		if (authNeededNow) a->setProperty("reason", "expired");
+		return var(a);
+	};
 	if (op == "hello") {
 		res->setProperty("connector", 1);
+		res->setProperty("authorization", authorizationState());
 		auto *plugin = new DynamicObject();
 		plugin->setProperty("name", "Odin 2");
 		plugin->setProperty("id", "com.TheWaveWarden.Odin2");
@@ -569,7 +583,8 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 						auto *o = new DynamicObject();
 						o->setProperty("type", juce::String(e.type));
 						if (!e.id.empty()) o->setProperty("id", juce::String(juce::CharPointer_UTF8(e.id.c_str())));
-						if (!e.name.empty()) o->setProperty("name", juce::String(juce::CharPointer_UTF8(e.name.c_str())));
+						if (e.type == "authorizationChanged") o->setProperty("state", juce::String(e.name));   // the demo keeps the state in `name`
+						else if (!e.name.empty()) o->setProperty("name", juce::String(juce::CharPointer_UTF8(e.name.c_str())));
 						events.add(var(o));
 					}
 		}
@@ -602,6 +617,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		macros.add("xy_y");
 		res->setProperty("macros", var(macros));
 	} else if (op == "current") {
+		res->setProperty("authorization", authorizationState());
 		if (!m_connector_current_id.empty()) {
 			res->setProperty("id", juce::String(m_connector_current_id));
 			// Spec 7.1: tell the host the rights of what is loaded now (the demo pack is restricted), so it can keep a protected sound's recipe away from outside services.
