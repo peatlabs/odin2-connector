@@ -1,5 +1,5 @@
 {
- "connector": 1,
+ "relay": 1,
  "plugin": {
   "name": "Odin 2",
   "id": "com.TheWaveWarden.Odin2",

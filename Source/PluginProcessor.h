@@ -17,7 +17,7 @@
 
 #include "../JuceLibraryCode/JuceHeader.h"
 #include "GlobalIncludes.h"
-#include <PresetBridge.h>
+#include <PresetRelay.h>
 #include <deque>
 #include <mutex>
 #include "OdinTreeListener.h"
@@ -46,13 +46,13 @@
 
 class OdinEditor;
 
-class OdinAudioProcessor : public AudioProcessor, public presetbridge::Handler {
+class OdinAudioProcessor : public AudioProcessor, public presetrelay::Handler {
 public:
 
-	// Preset Bridge (see connector/ and Source/PresetBridgeOdin.cpp)
+	// PresetRelay (see relay/ and Source/PresetRelayOdin.cpp)
 	std::string handleRequest(const std::string &requestJson) override;
 	bool connectorLoadFactory(int index);
-	bool connectorRestoreReference(const void *data, int sizeInBytes);   // a Preset Bridge reference state (Appendix E.1): load that factory sound; false when `data` is not one
+	bool connectorRestoreReference(const void *data, int sizeInBytes);   // a PresetRelay reference state (Appendix E.1): load that factory sound; false when `data` is not one
 	void migratePatchForBridge(ValueTree &patch) { migratePatch(patch); }   // lets the bridge read a preset the way Odin does
 	void connectorPatchLoaded(const ValueTree &patch);   // called at the end of readPatch (feeds the `events` op)
 	std::string m_connector_current_id;

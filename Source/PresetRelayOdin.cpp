@@ -1,7 +1,7 @@
-// Odin 2: Preset Bridge handler (spec v0.2 draft). Serves the 260 factory presets that are baked into the binary.
+// Odin 2: PresetRelay handler (spec v0.2 draft). Serves the 260 factory presets that are baked into the binary.
 #include "PluginProcessor.h"
-#include "PresetBridgeCatalog.h"
-#include <PresetBridge.h>
+#include "PresetRelayCatalog.h"
+#include <PresetRelay.h>
 #include <cstdlib>
 
 // Defined (non-inline) in gui/FactoryPresetBinaryMapping.h, which is only included by PatchBrowser.cpp.
@@ -17,15 +17,15 @@ const char *kDemoPack = "odin-demo-organ";
 
 // ---- Access level and throttling (spec 3.1 and 3.2) --------------------------------------------------------------------
 // Odin 2 is open source, so by default it shares everything ("open", no throttle). To try the lower levels, set
-// PRESETBRIDGE_ACCESS=catalog|audition|insight|open (and optionally PRESETBRIDGE_LOADS_PER_MINUTE=N) before the plugin loads.
+// PRESETRELAY_ACCESS=catalog|audition|insight|open (and optionally PRESETRELAY_LOADS_PER_MINUTE=N) before the plugin loads.
 struct BridgeConfig {
-	presetbridge::Access access = presetbridge::Access::open;
+	presetrelay::Access access = presetrelay::Access::open;
 	int loadsPerMinute = 0;
 	BridgeConfig() {
-		if (const char *a = std::getenv("PRESETBRIDGE_ACCESS"))
-			access = presetbridge::accessFromName(a, presetbridge::Access::open);
-		loadsPerMinute = (access == presetbridge::Access::audition || access == presetbridge::Access::insight) ? 10 : 0;
-		if (const char *n = std::getenv("PRESETBRIDGE_LOADS_PER_MINUTE"))
+		if (const char *a = std::getenv("PRESETRELAY_ACCESS"))
+			access = presetrelay::accessFromName(a, presetrelay::Access::open);
+		loadsPerMinute = (access == presetrelay::Access::audition || access == presetrelay::Access::insight) ? 10 : 0;
+		if (const char *n = std::getenv("PRESETRELAY_LOADS_PER_MINUTE"))
 			loadsPerMinute = std::atoi(n);
 	}
 };
@@ -33,15 +33,15 @@ BridgeConfig &bridgeConfig() {
 	static BridgeConfig c;
 	return c;
 }
-presetbridge::Throttle &loadThrottle() {
-	static presetbridge::Throttle t(bridgeConfig().loadsPerMinute);
+presetrelay::Throttle &loadThrottle() {
+	static presetrelay::Throttle t(bridgeConfig().loadsPerMinute);
 	return t;
 }
-static const char *const kReferenceStateMagic = "PBREF1:";   // starts a reference state (spec Appendix E.1); a real Odin 2 state is XML binary and never starts so
+static const char *const kReferenceStateMagic = "PRREF1:";   // starts a reference state (spec Appendix E.1); a real Odin 2 state is XML binary and never starts so
 
 bool opAllowed(const juce::String &op) {
-	using presetbridge::Access;
-	using presetbridge::atLeast;
+	using presetrelay::Access;
+	using presetrelay::atLeast;
 	const Access a = bridgeConfig().access;
 	if (op == "hello" || op == "list" || op == "get" || op == "collections" || op == "collection")
 		return true;
@@ -406,7 +406,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 	res->setProperty("ok", true);
 
 	if (!opAllowed(op))
-		return juce::JSON::toString(errorResponse("unsupported", "not offered at access level " + juce::String(presetbridge::accessName(bridgeConfig().access)) + ": " + op), true).toStdString();
+		return juce::JSON::toString(errorResponse("unsupported", "not offered at access level " + juce::String(presetrelay::accessName(bridgeConfig().access)) + ": " + op), true).toStdString();
 
 	// DEMO (spec 6): authorization is plugin-wide, so every instance reports a change in its own `events`; this instance notices the marker file appear or disappear.
 	const bool authNeededNow = demoNeedsAuthorization();
@@ -422,7 +422,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		return var(a);
 	};
 	if (op == "hello") {
-		res->setProperty("connector", 1);
+		res->setProperty("relay", 1);
 		res->setProperty("authorization", authorizationState());
 		auto *plugin = new DynamicObject();
 		plugin->setProperty("name", "Odin 2");
@@ -437,7 +437,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		identity->setProperty("au", var(au));
 		plugin->setProperty("identity", var(identity));
 		res->setProperty("plugin", var(plugin));
-		res->setProperty("access", presetbridge::accessName(bridgeConfig().access));
+		res->setProperty("access", presetrelay::accessName(bridgeConfig().access));
 		juce::Array<var> ops;
 		for (auto *o : {"hello", "list", "get", "load", "exportState", "current", "collections", "collection", "entitled", "events", "referenceState", "params"})
 			if (opAllowed(o))
@@ -487,7 +487,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		if (i < 0)
 			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
 		var record = presetRecord(i);
-		if (presetbridge::atLeast(bridgeConfig().access, presetbridge::Access::insight)) {
+		if (presetrelay::atLeast(bridgeConfig().access, presetrelay::Access::insight)) {
 			// Controller routing is part of the full record only (it needs the preset parsed), not of every row of `list`.
 			if (auto *obj = record.getDynamicObject())
 				obj->setProperty("controls", controlsForPreset(*this, i));
@@ -551,7 +551,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 			return juce::JSON::toString(err, true).toStdString();
 		}
 		const juce::String payload = juce::String(kReferenceStateMagic) + id;
-		res->setProperty("stateKind", "odin2.presetbridge.ref/1");
+		res->setProperty("stateKind", "odin2.presetrelay.ref/1");
 		res->setProperty("state", juce::Base64::toBase64(payload.toRawUTF8(), payload.getNumBytesAsUTF8()));
 		res->setProperty("portability", "reference");
 	} else if (op == "collections" || op == "collection") {

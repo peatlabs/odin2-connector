@@ -104,7 +104,7 @@ void OdinAudioProcessor::getStateInformation(MemoryBlock &destData) {
 void OdinAudioProcessor::setStateInformation(const void *data, int sizeInBytes) {
 
 	if (connectorRestoreReference(data, sizeInBytes))
-		return;   // a Preset Bridge reference state: it named a factory sound and that sound is now loaded
+		return;   // a PresetRelay reference state: it named a factory sound and that sound is now loaded
 
 	// disable for standalone plugins
 	//if (wrapperType == wrapperType_Standalone) {
