@@ -37,13 +37,15 @@ presetbridge::Throttle &loadThrottle() {
 	static presetbridge::Throttle t(bridgeConfig().loadsPerMinute);
 	return t;
 }
+static const char *const kReferenceStateMagic = "PBREF1:";   // starts a reference state (spec Appendix E.1); a real Odin 2 state is XML binary and never starts so
+
 bool opAllowed(const juce::String &op) {
 	using presetbridge::Access;
 	using presetbridge::atLeast;
 	const Access a = bridgeConfig().access;
 	if (op == "hello" || op == "list" || op == "get" || op == "collections" || op == "collection")
 		return true;
-	if (op == "load" || op == "current" || op == "entitled" || op == "events")
+	if (op == "load" || op == "current" || op == "entitled" || op == "events" || op == "referenceState")
 		return atLeast(a, Access::audition);
 	if (op == "params")
 		return atLeast(a, Access::insight);
@@ -371,6 +373,15 @@ static void runOnMessageThread(std::function<void()> fn) {
 	    &ctx);
 }
 
+bool OdinAudioProcessor::connectorRestoreReference(const void *data, int sizeInBytes) {
+	const int n = (int)std::strlen(kReferenceStateMagic);
+	if (sizeInBytes <= n || std::memcmp(data, kReferenceStateMagic, (size_t)n) != 0)
+		return false;
+	const juce::String id = juce::String::fromUTF8((const char *)data + n, sizeInBytes - n);
+	const int i = indexForId(id);
+	return i >= 0 && connectorLoadFactory(i);
+}
+
 bool OdinAudioProcessor::connectorLoadFactory(int index) {
 	const auto data = getFactoryPresetBinaryData(kConnectorCatalog[index].name);
 	if (data.first == nullptr)
@@ -428,7 +439,7 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		res->setProperty("plugin", var(plugin));
 		res->setProperty("access", presetbridge::accessName(bridgeConfig().access));
 		juce::Array<var> ops;
-		for (auto *o : {"hello", "list", "get", "load", "exportState", "current", "collections", "collection", "entitled", "events", "params"})
+		for (auto *o : {"hello", "list", "get", "load", "exportState", "current", "collections", "collection", "entitled", "events", "referenceState", "params"})
 			if (opAllowed(o))
 				ops.add(juce::String(o));
 		res->setProperty("ops", var(ops));
@@ -526,6 +537,23 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 			res->setProperty("stateKind", "au.fullState/juce-getStateInformation");
 			res->setProperty("state", juce::Base64::toBase64(exported.getData(), exported.getSize()));
 		}
+	} else if (op == "referenceState") {
+		// A small pointer to the factory sound (spec 6, Appendix E.1). setStateInformation understands it, so a host's saved patch reopens on this sound
+		// without containing it. It carries the id only: no parameters, no program.
+		const auto id = req["id"].toString();
+		const int i = indexForId(id);
+		if (i < 0)
+			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
+		if (demoNeedsAuthorization()) {
+			var err = errorResponse("needs_authorization", "open the plugin to authorize it");
+			if (auto *e = err["error"].getDynamicObject())
+				e->setProperty("reason", "expired");
+			return juce::JSON::toString(err, true).toStdString();
+		}
+		const juce::String payload = juce::String(kReferenceStateMagic) + id;
+		res->setProperty("stateKind", "odin2.presetbridge.ref/1");
+		res->setProperty("state", juce::Base64::toBase64(payload.toRawUTF8(), payload.getNumBytesAsUTF8()));
+		res->setProperty("portability", "reference");
 	} else if (op == "collections" || op == "collection") {
 		// Factory categories double as collections.
 		juce::StringArray cats;
