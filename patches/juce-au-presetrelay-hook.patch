@@ -6,7 +6,7 @@ index 3759d5d..27a05a9 100644
  #include <juce_audio_processors/format_types/juce_LegacyAudioParameter.cpp>
  #include <juce_audio_processors/format_types/juce_AU_Shared.h>
  
-+// Preset Bridge hook (optional): active only if the plugin's include path has PresetRelay.h.
++// PresetRelay hook (optional): active only if the plugin's include path has PresetRelay.h.
 +#if __has_include(<PresetRelay.h>)
 + #include <PresetRelay.h>
 + #include <PresetRelay_AU.h>
