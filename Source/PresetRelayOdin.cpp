@@ -506,10 +506,10 @@ struct PresetRelayState {
 
 	// Messages from here on run on the message thread, inside `guarded`.
 	LoadOutcome checkAllowed(int index) {
-		if (demoNeedsAuthorization())
-			return LoadOutcome::needsAuthorization("expired");
 		if (isDemoRestricted(kFactoryPresets[index].category) && !demoPackOwned())
 			return LoadOutcome::notEntitled();
+		if (demoNeedsAuthorization())
+			return LoadOutcome::needsAuthorization("expired");
 		return LoadOutcome::ok();
 	}
 
@@ -687,9 +687,12 @@ struct PresetRelayState {
 		const int i = factoryData().indexFor(id);
 		if (i < 0)
 			return presetrelay::errorReply("not_found", "no such preset");
+		const bool restricted = isDemoRestricted(kFactoryPresets[i].category);
+		if (restricted && !demoPackOwned())
+			return presetrelay::errorReply("not_entitled", "the pack is not owned");
 		if (demoNeedsAuthorization())
 			return presetrelay::errorReply("needs_authorization", "open the plugin to authorize it", 0, "expired");
-		if (isDemoRestricted(kFactoryPresets[i].category))
+		if (restricted)
 			return presetrelay::errorReply("denied", "this preset's policy does not allow capture");
 		juce::MemoryBlock state;
 		{
