@@ -1,8 +1,8 @@
 diff --git a/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm b/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm
-index 3759d5d..12cbfb3 100644
+index 3759d5d..e659b39 100644
 --- a/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm
 +++ b/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm
-@@ -87,6 +87,89 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
+@@ -87,6 +87,105 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
  #include <juce_audio_processors/format_types/juce_LegacyAudioParameter.cpp>
  #include <juce_audio_processors/format_types/juce_AU_Shared.h>
  
@@ -36,6 +36,22 @@ index 3759d5d..12cbfb3 100644
 +        {
 +            return nullptr;
 +        }
++    }
++
++    // Adds the state marker (spec E.4) under the top-level key "PresetRelay" when the handler offers one and it converts. Never throws,
++    // never changes anything else in `dict`. Only SaveState calls it: RestoreState ignores the key (AUBase reads fixed keys and
++    // SaveState builds a new dictionary), so a restored marker is never handed back.
++    inline void addMarker (presetrelay::Handler& handler, CFMutableDictionaryRef dict)
++    {
++        try
++        {
++            if (auto* marker = presetrelay::markerToCF (handler.stateMarkerJson()))
++            {
++                CFDictionarySetValue (dict, CFSTR ("PresetRelay"), marker);
++                CFRelease (marker);
++            }
++        }
++        catch (...) {}
 +    }
 +
 +    // The last reply, kept for the host's next read of the property. Every access holds the mutex; requests run outside it.
@@ -92,7 +108,7 @@ index 3759d5d..12cbfb3 100644
  //==============================================================================
  using namespace juce;
  
-@@ -117,6 +200,9 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
+@@ -117,6 +216,9 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
      }
  
      std::unique_ptr<AudioProcessor> juceFilter;
@@ -102,7 +118,7 @@ index 3759d5d..12cbfb3 100644
  };
  
  //==============================================================================
-@@ -460,6 +546,15 @@ ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
+@@ -460,6 +562,15 @@ ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
                      outWritable = false;
                      return noErr;
  
@@ -118,7 +134,7 @@ index 3759d5d..12cbfb3 100644
                  default: break;
              }
          }
-@@ -476,6 +571,47 @@ ComponentResult GetProperty (AudioUnitPropertyID inID,
+@@ -476,6 +587,47 @@ ComponentResult GetProperty (AudioUnitPropertyID inID,
          {
              switch (inID)
              {
@@ -166,7 +182,7 @@ index 3759d5d..12cbfb3 100644
                  case kAudioUnitProperty_ParameterClumpName:
  
                      if (auto* clumpNameInfo = (AudioUnitParameterNameInfo*) outData)
-@@ -622,6 +758,19 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
+@@ -622,6 +774,19 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
          {
              switch (inID)
              {
@@ -186,3 +202,15 @@ index 3759d5d..12cbfb3 100644
                 #if JucePlugin_ProducesMidiOutput || JucePlugin_IsMidiEffect
                  case kAudioUnitProperty_MIDIOutputCallback:
                      if (inDataSize < sizeof (AUMIDIOutputCallbackStruct))
+@@ -723,6 +888,11 @@ ComponentResult SaveState (CFPropertyListRef* outData) override
+                 CFUniquePtr<CFStringRef> key (CFStringCreateWithCString (kCFAllocatorDefault, JUCE_STATE_DICTIONARY_KEY, kCFStringEncodingUTF8));
+                 CFDictionarySetValue (dict, key.get(), ourState.get());
+             }
++
++       #if JUCE_PRESET_BRIDGE
++        if (auto* handler = dynamic_cast<presetrelay::Handler*> (juceFilter.get()))
++            presetrelayhook::addMarker (*handler, dict);
++       #endif
+         }
+ 
+         return noErr;

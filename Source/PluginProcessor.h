@@ -57,6 +57,7 @@ public:
 	bool connectorRestoreReference(const void *data, int sizeInBytes);   // a PresetRelay reference state (Appendix E.1): load that factory sound; false when `data` is not one
 	void migratePatchForBridge(ValueTree &patch) { migratePatch(patch); }   // lets the bridge read a preset the way Odin does
 	void connectorPatchLoaded(const ValueTree &patch);   // called at the end of readPatch (feeds `events` and `current`)
+	std::string stateMarkerJson() override;   // PresetRelay state marker (Appendix E.4): the loaded catalog sound, written by the patched AU wrapper when it saves state
 	void applyLoadedPatch(const ValueTree &patch);   // readPatch plus what a restored state also needs (versions, draw tables, editor)
 	int m_read_patch_depth = 0;         // readPatch loads the init patch first for old presets; only the outermost call is a "preset change"
 

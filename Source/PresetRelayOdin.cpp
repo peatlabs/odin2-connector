@@ -462,12 +462,19 @@ struct PresetRelayState {
 		};
 		catalog.runLoad = [](const std::function<LoadOutcome()> &job) { return onMessageThread(job); };
 		catalog.load = [token](const std::string &id) { return guarded(token, [&](PresetRelayState &s) { return s.loadById(id); }); };
+		catalog.idStability = "permanent";   // a factory id is the preset name path, the same on every install and run
+		// `current` runs on the message thread for the relay op and on the thread that saves state for the state marker, so it never hops and
+		// never waits there: when the state is busy (a load holds it) the marker is left out.
 		catalog.current = [token] {
 			presetrelay::CurrentSound c;
-			guarded(token, [&](PresetRelayState &s) {
-				c = s.currentSound();
-				return LoadOutcome::ok();
-			});
+			auto read = [&](PresetRelayState &s) { c = s.currentSound(); };
+			if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+				guarded(token, [&](PresetRelayState &s) {
+					read(s);
+					return LoadOutcome::ok();
+				});
+			else
+				tryGuarded(token, read);
 			return c;
 		};
 		catalog.referenceState = [token](const std::string &id) {
@@ -483,6 +490,16 @@ struct PresetRelayState {
 			alive->state = nullptr;
 		}
 		catalog.shutdown();
+	}
+
+	// Like guarded, but never waits: false when the lock is taken. The state marker is built on the thread that saves state, which must not block.
+	template <class F>
+	static bool tryGuarded(const std::shared_ptr<PresetRelayAlive> &token, F &&f) {
+		std::unique_lock<std::mutex> g(token->lock, std::try_to_lock);
+		if (!g.owns_lock() || token->state == nullptr)
+			return false;
+		f(*token->state);
+		return true;
 	}
 
 	// Runs f on the live state if the plugin still exists. Holds the lock for the whole call, so the plugin cannot be destroyed under it.
@@ -502,6 +519,7 @@ struct PresetRelayState {
 	std::string currentId, loadingId;
 	std::map<std::string, std::string> baseline;
 	bool haveBaseline = false;
+	bool baselineKnown = true;   // false when the loaded sound was matched to the catalog by name: edits before that are unknown
 	std::mutex customLock;   // one exportState, params or controls build at a time
 
 	// Messages from here on run on the message thread, inside `guarded`.
@@ -561,6 +579,7 @@ struct PresetRelayState {
 		}
 		c.id = currentId;
 		c.modified = now != baseline;
+		c.modifiedKnown = baselineKnown;
 		const int i = factoryData().indexFor(currentId);
 		if (i >= 0)
 			c.rightsJson = rightsJsonFor(i);
@@ -621,6 +640,7 @@ struct PresetRelayState {
 		{
 			std::lock_guard<std::mutex> g(soundLock);
 			id = loadingId;
+			baselineKnown = !id.empty();   // only a relay load knows the sound it started from
 			if (id.empty() && name.isNotEmpty()) {
 				const auto it = factoryData().byName.find(name.toStdString());
 				if (it != factoryData().byName.end() && it->second.first == 1)
@@ -808,6 +828,10 @@ struct PresetRelayState {
 PresetRelayState &OdinAudioProcessor::relay() {
 	std::call_once(m_relay_once, [this] { m_relay = std::make_shared<PresetRelayState>(*this); });
 	return *m_relay;
+}
+
+std::string OdinAudioProcessor::stateMarkerJson() {
+	return relay().catalog.stateMarkerJson();
 }
 
 std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
