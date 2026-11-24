@@ -149,34 +149,45 @@ void OdinAudioProcessor::setStateInformation(const void *data, int sizeInBytes) 
 		if (xmlState->hasTagName(m_value_tree.state.getType())) {
 
 			//avoid reading from newer patch versions
-			int patch_migration_version_read =
-			    xmlState->getChildByName("misc")->getIntAttribute("patch_migration_version");
+			int patch_migration_version_read = 0;
+			if (auto *misc = xmlState->getChildByName("misc"))
+				patch_migration_version_read = misc->getIntAttribute("patch_migration_version");
 			if (patch_migration_version_read > ODIN_PATCH_MIGRATION_VERSION) {
-				AlertWindow::showMessageBox(
-				    AlertWindow::AlertIconType::WarningIcon,
-				    "You are trying to load a project which was saved with a newer Version of Odin2. Please go to "
-				    "www.thewavewarden.com and download the newest version to properly use this project!",
-				    "Thanks, I will!");
+				// setStateInformation can run off the message thread, where a modal box must not open
+				MessageManager::callAsync([] {
+					AlertWindow::showMessageBoxAsync(
+					    AlertWindow::AlertIconType::WarningIcon,
+					    "You are trying to load a project which was saved with a newer Version of Odin2. Please go to "
+					    "www.thewavewarden.com and download the newest version to properly use this project!",
+					    "Thanks, I will!");
+				});
 				return;
 			}
 
-			//load data
-			readPatch(ValueTree::fromXml(*xmlState));
-
-			//set the correct version since an old one was maybe set from patch
-			m_value_tree.state.getChildWithName("misc").setProperty("version_minor", ODIN_MINOR_VERSION, nullptr);
-			m_value_tree.state.getChildWithName("misc").setProperty("version_patch", ODIN_PATCH_VERSION, nullptr);
-			m_value_tree.state.getChildWithName("misc").setProperty(
-			    "patch_migration_version", ODIN_PATCH_MIGRATION_VERSION, nullptr);
-
-			m_force_values_onto_gui = true;
-
-			createDrawTablesFromValueTree();
-
-			if (m_editor_pointer) {
-				m_editor_pointer->forceValueTreeOntoComponents(false);
-			}
+			const auto patch = ValueTree::fromXml(*xmlState);
+			if (patch.isValid())
+				applyLoadedPatch(patch);
 		}
+	}
+}
+
+// loads a patch into the running instance and brings everything that depends on it up to date; used for a restored state and for a PresetRelay load
+void OdinAudioProcessor::applyLoadedPatch(const ValueTree &patch) {
+	//load data
+	readPatch(patch);
+
+	//set the correct version since an old one was maybe set from patch
+	m_value_tree.state.getChildWithName("misc").setProperty("version_minor", ODIN_MINOR_VERSION, nullptr);
+	m_value_tree.state.getChildWithName("misc").setProperty("version_patch", ODIN_PATCH_VERSION, nullptr);
+	m_value_tree.state.getChildWithName("misc").setProperty(
+	    "patch_migration_version", ODIN_PATCH_MIGRATION_VERSION, nullptr);
+
+	m_force_values_onto_gui = true;
+
+	createDrawTablesFromValueTree();
+
+	if (m_editor_pointer) {
+		m_editor_pointer->forceValueTreeOntoComponents(false);
 	}
 }
 

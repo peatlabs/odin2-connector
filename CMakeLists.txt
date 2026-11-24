@@ -83,6 +83,9 @@ if(APPLE AND TARGET Odin2_AU)
     VERBATIM)
 endif()
 
+# The PresetRelay catalog helper is C++17; the rest of the plugin stays on JUCE's C++14.
+set_source_files_properties("Source/PresetRelayOdin.cpp" PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++17,-std=c++17>")
+
 # ==================== Check OS =======================
 target_include_directories(Odin2 
   PUBLIC

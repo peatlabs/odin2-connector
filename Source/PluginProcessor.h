@@ -18,7 +18,7 @@
 #include "../JuceLibraryCode/JuceHeader.h"
 #include "GlobalIncludes.h"
 #include <PresetRelay.h>
-#include <deque>
+#include <memory>
 #include <mutex>
 #include "OdinTreeListener.h"
 #include "audio/FX/Chorus.h"
@@ -45,28 +45,20 @@
 #include <list>
 
 class OdinEditor;
+struct PresetRelayState;
 
 class OdinAudioProcessor : public AudioProcessor, public presetrelay::Handler {
+	friend struct PresetRelayState;   // the relay reads and loads the sound through the same members the plugin uses
+
 public:
 
-	// PresetRelay (see relay/ and Source/PresetRelayOdin.cpp)
+	// PresetRelay (see Source/PresetRelayOdin.cpp)
 	std::string handleRequest(const std::string &requestJson) override;
-	bool connectorLoadFactory(int index);
 	bool connectorRestoreReference(const void *data, int sizeInBytes);   // a PresetRelay reference state (Appendix E.1): load that factory sound; false when `data` is not one
 	void migratePatchForBridge(ValueTree &patch) { migratePatch(patch); }   // lets the bridge read a preset the way Odin does
-	void connectorPatchLoaded(const ValueTree &patch);   // called at the end of readPatch (feeds the `events` op)
-	std::string m_connector_current_id;
+	void connectorPatchLoaded(const ValueTree &patch);   // called at the end of readPatch (feeds `events` and `current`)
+	void applyLoadedPatch(const ValueTree &patch);   // readPatch plus what a restored state also needs (versions, draw tables, editor)
 	int m_read_patch_depth = 0;         // readPatch loads the init patch first for old presets; only the outermost call is a "preset change"
-	bool m_connector_loading = false;   // true while the bridge itself is loading (so its own loads are not reported twice)
-	bool m_connector_quiet = false;     // true while the bridge borrows the engine to export a state (no events)
-	struct ConnectorEvent {
-		long long seq;
-		std::string type, id, name;
-	};
-	std::deque<ConnectorEvent> m_connector_events;
-	std::mutex m_connector_events_mutex;
-	long long m_connector_event_seq = 0;
-	bool m_connector_auth_needed = false;   // demo: last authorization state this instance reported (spec 6)
 
 	OdinAudioProcessor();
 	~OdinAudioProcessor();
@@ -352,6 +344,11 @@ private:
 	std::map<int, float> m_unison_gain_factors                = {
         {1, 1.f}, {2, 0.86f}, {3, 0.75f}, {4, 0.65f}, {6, 0.53f}, {12, 0.45f}};
 #include "AudioVarDeclarations.h"
+
+	// Declared last so it is destroyed first: its destructor stops PresetRelay requests before the members they use go away.
+	PresetRelayState &relay();
+	std::once_flag m_relay_once;
+	std::shared_ptr<PresetRelayState> m_relay;
 	//==============================================================================
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OdinAudioProcessor)
 };

@@ -1,60 +1,52 @@
 // Odin 2: PresetRelay handler (spec v0.2 draft). Serves the 260 factory presets that are baked into the binary.
 #include "PluginProcessor.h"
-#include "PresetRelayCatalog.h"
+#include "FactoryPresetList.h"
 #include <PresetRelay.h>
+#include <PresetRelayCatalog.h>
+#include <atomic>
 #include <cstdlib>
+#include <map>
+#include <unordered_map>
 
 // Defined (non-inline) in gui/FactoryPresetBinaryMapping.h, which is only included by PatchBrowser.cpp.
 std::pair<const char *, int> getFactoryPresetBinaryData(const std::string &p_preset);
 
 namespace {
 using juce::DynamicObject;
-using juce::StringArray;
 using juce::var;
+using presetrelay::LoadOutcome;
 
-const char *kRevision = "odin2-2.4.1-factory";
+const char *kRevision = "odin2-2.4.1-factory";   // the catalog is fixed per build: the revision changes with the version
 const char *kDemoPack = "odin-demo-organ";
+const char *const kReferenceStateMagic = "PRREF1:";   // starts a reference state (spec Appendix E.1); a real Odin 2 state is XML binary and never starts so
+constexpr int kTimeoutMs = 10000;   // what hello promises; the wait for the message thread is shorter so lock wait plus hop stay inside it
+constexpr int kHopMs = 5000;
+constexpr std::size_t kMaxEntitledItems = 256;
 
-// ---- Access level and throttling (spec 3.1 and 3.2) --------------------------------------------------------------------
-// Odin 2 is open source, so by default it shares everything ("open", no throttle). To try the lower levels, set
-// PRESETRELAY_ACCESS=catalog|audition|insight|open (and optionally PRESETRELAY_LOADS_PER_MINUTE=N) before the plugin loads.
-struct BridgeConfig {
+// Access level and load limit. Odin 2 is open source, so by default it shares everything ("open", no throttle).
+// PRESETRELAY_ACCESS=catalog|audition|insight|open and PRESETRELAY_LOADS_PER_MINUTE=N exist to try the lower levels in tests; they are read once
+// when the first instance starts. A negative or unreadable limit is ignored, so a typo never switches the throttle off.
+struct RelayConfig {
 	presetrelay::Access access = presetrelay::Access::open;
 	int loadsPerMinute = 0;
-	BridgeConfig() {
+	RelayConfig() {
 		if (const char *a = std::getenv("PRESETRELAY_ACCESS"))
 			access = presetrelay::accessFromName(a, presetrelay::Access::open);
 		loadsPerMinute = (access == presetrelay::Access::audition || access == presetrelay::Access::insight) ? 10 : 0;
-		if (const char *n = std::getenv("PRESETRELAY_LOADS_PER_MINUTE"))
-			loadsPerMinute = std::atoi(n);
+		if (const char *n = std::getenv("PRESETRELAY_LOADS_PER_MINUTE")) {
+			char *end = nullptr;
+			const long v = std::strtol(n, &end, 10);
+			if (end != n && *end == '\0' && v >= 0 && v <= 100000)
+				loadsPerMinute = (int)v;
+		}
 	}
 };
-BridgeConfig &bridgeConfig() {
-	static BridgeConfig c;
+const RelayConfig &relayConfig() {
+	static const RelayConfig c;
 	return c;
 }
-presetrelay::Throttle &loadThrottle() {
-	static presetrelay::Throttle t(bridgeConfig().loadsPerMinute);
-	return t;
-}
-static const char *const kReferenceStateMagic = "PRREF1:";   // starts a reference state (spec Appendix E.1); a real Odin 2 state is XML binary and never starts so
 
-bool opAllowed(const juce::String &op) {
-	using presetrelay::Access;
-	using presetrelay::atLeast;
-	const Access a = bridgeConfig().access;
-	if (op == "hello" || op == "list" || op == "get" || op == "collections" || op == "collection")
-		return true;
-	if (op == "load" || op == "current" || op == "entitled" || op == "events" || op == "referenceState")
-		return atLeast(a, Access::audition);
-	if (op == "params")
-		return atLeast(a, Access::insight);
-	if (op == "exportState")
-		return atLeast(a, Access::open);
-	return false;
-}
-
-// ---- Roles: Odin 2's own ids -> the spec's shared vocabulary (spec 6, roles) ----------------------------------------------------
+// Odin 2's own ids -> the spec's shared vocabulary (spec 6, roles).
 // Sources in the mod matrix (ModMatrix.cpp setModSource). Anything without a shared name keeps an Odin-specific one.
 std::string sourceRole(int s) {
 	switch (s) {
@@ -179,34 +171,29 @@ std::string paramRole(const juce::String &id) {
 
 bool isDemoRestricted(const char *category) { return juce::String(category) == "Organ"; }
 
-// DEMO entitlement: "owned" if this marker file exists. A real plugin would check its own license/activation data.
+// DEMO ONLY: the files below stand in for a licence check. They sit in a folder any process of the user can write, so a real plugin must not
+// decide ownership or authorization from them; it asks its own licence or activation data.
 bool demoPackOwned() {
 	return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 	    .getChildFile("Application Support/Odin2/entitlements").getChildFile(kDemoPack).existsAsFile();
 }
 
-// DEMO authorization (spec 6): while this marker file exists, the plugin behaves like one whose licence has expired.
+// DEMO ONLY (spec 6): while this marker file exists, the plugin behaves like one whose licence has expired.
 bool demoNeedsAuthorization() {
 	return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 	    .getChildFile("Application Support/Odin2/needs-authorization").existsAsFile();
 }
 
-var errorResponse(const char *code, const juce::String &message, int retryAfterMs = 0) {
-	auto *err = new DynamicObject();
-	err->setProperty("code", code);
-	err->setProperty("message", message);
-	if (retryAfterMs > 0)
-		err->setProperty("retryAfterMs", retryAfterMs);
-	auto *r = new DynamicObject();
-	r->setProperty("ok", false);
-	r->setProperty("error", var(err));
-	return var(r);
+std::string idFor(int index) {
+	return std::string("factory/") + kFactoryPresets[index].category + "/" + kFactoryPresets[index].name;
 }
 
+std::string toJson(const var &v) { return juce::JSON::toString(v, true).toStdString(); }
+
 var presetRecord(int index) {
-	const auto &e = kConnectorCatalog[index];
+	const auto &e = kFactoryPresets[index];
 	auto *r = new DynamicObject();
-	r->setProperty("id", juce::String("factory/") + e.category + "/" + e.name);
+	r->setProperty("id", juce::String::fromUTF8(idFor(index).c_str()));
 	r->setProperty("name", juce::String(juce::CharPointer_UTF8(e.name)));
 	r->setProperty("origin", "factory");
 	r->setProperty("available", true);
@@ -246,11 +233,106 @@ var presetRecord(int index) {
 	return var(r);
 }
 
-int indexForId(const juce::String &id) {
-	for (int i = 0; i < kConnectorCatalogSize; ++i)
-		if (juce::String("factory/") + kConnectorCatalog[i].category + "/" + kConnectorCatalog[i].name == id)
-			return i;
-	return -1;
+std::string rightsJsonFor(int index) {
+	auto *rights = new DynamicObject();
+	if (isDemoRestricted(kFactoryPresets[index].category)) {
+		rights->setProperty("level", "restricted");
+		rights->setProperty("pack", kDemoPack);
+	} else {
+		rights->setProperty("level", "free");
+	}
+	return toJson(var(rights));
+}
+
+// Everything derived from the fixed preset list, built once per process.
+struct FactoryData {
+	std::vector<std::string> records, collections;
+	std::unordered_map<std::string, int> indexById;
+	std::unordered_map<std::string, std::pair<int, int>> byName;   // preset name -> {how many presets have it, last index}
+	std::string packsJson;
+	FactoryData() {
+		std::map<std::string, std::vector<int>> categories;
+		for (int i = 0; i < kFactoryPresetCount; ++i) {
+			records.push_back(toJson(presetRecord(i)));
+			indexById.emplace(idFor(i), i);
+			auto &n = byName[kFactoryPresets[i].name];
+			n = {n.first + 1, i};
+			categories[kFactoryPresets[i].category].push_back(i);
+		}
+		for (auto &c : categories) {
+			auto *o = new DynamicObject();
+			o->setProperty("id", juce::String::fromUTF8(("category/" + c.first).c_str()));
+			o->setProperty("name", juce::String(juce::CharPointer_UTF8(c.first.c_str())));
+			o->setProperty("kind", "factory");
+			juce::Array<var> ids;
+			for (int i : c.second) ids.add(juce::String::fromUTF8(idFor(i).c_str()));
+			o->setProperty("presetIds", var(ids));
+			collections.push_back(toJson(var(o)));
+		}
+		// DEMO ONLY (spec 7): the fake Organ pack states its rights and policy once, for every preset in it.
+		auto *packRights = new DynamicObject();
+		packRights->setProperty("level", "restricted");
+		packRights->setProperty("pack", kDemoPack);
+		packRights->setProperty("acquire", "https://example.com/odin-demo-pack/buy");
+		auto *packPolicy = new DynamicObject();
+		packPolicy->setProperty("ai", "deny");
+		packPolicy->setProperty("training", "deny");
+		packPolicy->setProperty("render", "ask");
+		auto *demoPack = new DynamicObject();
+		demoPack->setProperty("id", kDemoPack);
+		demoPack->setProperty("name", "Demo Organ Pack (fake)");
+		demoPack->setProperty("rights", var(packRights));
+		demoPack->setProperty("policy", var(packPolicy));
+		juce::Array<var> packs;
+		packs.add(var(demoPack));
+		packsJson = toJson(var(packs));
+	}
+	int indexFor(const std::string &id) const {
+		const auto it = indexById.find(id);
+		return it == indexById.end() ? -1 : it->second;
+	}
+};
+const FactoryData &factoryData() {
+	static const FactoryData d;
+	return d;
+}
+
+// The parts of the live sound that a user edit changes, as text, so two moments can be compared. Performance controls, the host tempo and the
+// version stamps that loading rewrites are left out.
+std::map<std::string, std::string> soundSnapshot(const juce::ValueTree &state) {
+	std::map<std::string, std::string> out;
+	static const char *const sections[] = {"draw", "osc", "fx", "lfo", "misc", "mod"};
+	for (int i = 0; i < state.getNumChildren(); ++i) {
+		const auto child = state.getChild(i);
+		if (child.hasType("PARAM")) {
+			const auto id = child["id"].toString();
+			if (id != "modwheel" && id != "pitchbend")
+				out["p:" + id.toStdString()] = child["value"].toString().toStdString();
+			continue;
+		}
+		for (auto *section : sections) {
+			if (!child.hasType(section)) continue;
+			for (int p = 0; p < child.getNumProperties(); ++p) {
+				const auto name = child.getPropertyName(p).toString();
+				if (name == "BPM" || name == "version_minor" || name == "version_patch" || name == "patch_migration_version") continue;
+				out[std::string(section) + "." + name.toStdString()] = child.getProperty(child.getPropertyName(p)).toString().toStdString();
+			}
+		}
+	}
+	return out;
+}
+
+// Runs the job on the JUCE message thread (inline when already there) and waits a bounded time. A job that is still queued when the wait ends
+// finishes later without anyone reading its result; it only touches state it holds a share of.
+LoadOutcome onMessageThread(const std::function<LoadOutcome()> &job) {
+	if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+		return job();
+	return presetrelay::hopWithTimeout([](std::function<void()> f) { juce::MessageManager::callAsync(std::move(f)); }, job, kHopMs);
+}
+
+std::string errorEventBody(const std::string &code, const std::string &message) {
+	const std::string prefix = "{\"ok\":false,\"error\":";
+	return presetrelay::errorReply(code, message).substr(prefix.size());   // the error object plus the closing brace of the event
 }
 }  // namespace
 
@@ -259,7 +341,7 @@ int indexForId(const juce::String &id) {
 // result. Odin applies source * a * |a|, so the share of the target's range moved at full travel is a * |a|.
 static var controlsForPreset(OdinAudioProcessor &proc, int index) {
 	juce::Array<var> out;
-	const auto data = getFactoryPresetBinaryData(kConnectorCatalog[index].name);
+	const auto data = getFactoryPresetBinaryData(kFactoryPresets[index].name);
 	if (data.first == nullptr) return var(out);
 	juce::MemoryInputStream stream(data.first, (size_t)data.second, false);
 	auto tree = juce::ValueTree::readFromStream(stream).createCopy();
@@ -340,287 +422,296 @@ static var controlsForPreset(OdinAudioProcessor &proc, int index) {
 	return var(out);
 }
 
-// Records that a patch was loaded, for the pull-style `events` op. A load the bridge made itself already knows its id; a load made
-// from Odin's own browser is matched to the catalog by patch name when that name is unique.
-void OdinAudioProcessor::connectorPatchLoaded(const juce::ValueTree &patch) {
-	if (m_connector_quiet) return;
-	std::string id = m_connector_loading ? m_connector_current_id : std::string();
-	const juce::String name = patch.getChildWithName("misc")["patch_name"].toString();
-	if (id.empty() && name.isNotEmpty()) {
-		int matches = 0, found = -1;
-		for (int i = 0; i < kConnectorCatalogSize; ++i)
-			if (name == juce::String(juce::CharPointer_UTF8(kConnectorCatalog[i].name))) { ++matches; found = i; }
-		if (matches == 1)
-			id = (juce::String("factory/") + kConnectorCatalog[found].category + "/" + kConnectorCatalog[found].name).toStdString();
-	}
-	std::lock_guard<std::mutex> g(m_connector_events_mutex);
-	m_connector_events.push_back({++m_connector_event_seq, "presetChanged", id, name.toStdString()});
-	while (m_connector_events.size() > 256) m_connector_events.pop_front();
-}
+// Lets a hopped job find out that the plugin is gone: the plugin clears `state` under the lock before it dies.
+struct PresetRelayAlive {
+	std::mutex lock;
+	PresetRelayState *state = nullptr;
+};
 
-// Runs fn on the JUCE message thread (immediately if already there) and waits for it.
-static void runOnMessageThread(std::function<void()> fn) {
-	if (juce::MessageManager::getInstance()->isThisTheMessageThread()) {
-		fn();
-		return;
-	}
-	struct Ctx { std::function<void()> fn; } ctx{std::move(fn)};
-	juce::MessageManager::getInstance()->callFunctionOnMessageThread(
-	    [](void *c) -> void * {
-		    static_cast<Ctx *>(c)->fn();
-		    return nullptr;
-	    },
-	    &ctx);
-}
-
-bool OdinAudioProcessor::connectorRestoreReference(const void *data, int sizeInBytes) {
-	const int n = (int)std::strlen(kReferenceStateMagic);
-	if (sizeInBytes <= n || std::memcmp(data, kReferenceStateMagic, (size_t)n) != 0)
-		return false;
-	const juce::String id = juce::String::fromUTF8((const char *)data + n, sizeInBytes - n);
-	const int i = indexForId(id);
-	return i >= 0 && connectorLoadFactory(i);
-}
-
-bool OdinAudioProcessor::connectorLoadFactory(int index) {
-	const auto data = getFactoryPresetBinaryData(kConnectorCatalog[index].name);
-	if (data.first == nullptr)
-		return false;
-	juce::MemoryInputStream stream(data.first, (size_t)data.second, false);
-	m_connector_current_id = (juce::String("factory/") + kConnectorCatalog[index].category + "/" + kConnectorCatalog[index].name).toStdString();
-	m_connector_loading = true;
-	readPatch(juce::ValueTree::readFromStream(stream));
-	m_connector_loading = false;
-	return true;
-}
-
-std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
-	const var req = juce::JSON::parse(juce::String(requestJson));
-	if (!req.isObject())
-		return juce::JSON::toString(errorResponse("bad_request", "request is not a JSON object"), true).toStdString();
-	if (!req["op"].isString() || req["op"].toString().isEmpty())
-		return juce::JSON::toString(errorResponse("bad_request", "request needs a string \"op\""), true).toStdString();
-	const juce::String op = req["op"].toString();
-	auto *res = new DynamicObject();
-	var out(res);
-	res->setProperty("ok", true);
-
-	if (!opAllowed(op))
-		return juce::JSON::toString(errorResponse("unsupported", "not offered at access level " + juce::String(presetrelay::accessName(bridgeConfig().access)) + ": " + op), true).toStdString();
-
-	// DEMO (spec 6): authorization is plugin-wide, so every instance reports a change in its own `events`; this instance notices the marker file appear or disappear.
-	const bool authNeededNow = demoNeedsAuthorization();
-	if (authNeededNow != m_connector_auth_needed) {
-		std::lock_guard<std::mutex> g(m_connector_events_mutex);
-		m_connector_events.push_back({++m_connector_event_seq, "authorizationChanged", "", authNeededNow ? "needed" : "ok"});
-		m_connector_auth_needed = authNeededNow;
-	}
-	auto authorizationState = [&]() {
-		auto *a = new DynamicObject();
-		a->setProperty("state", authNeededNow ? "needed" : "ok");
-		if (authNeededNow) a->setProperty("reason", "expired");
-		return var(a);
-	};
-	if (op == "hello") {
-		res->setProperty("relay", 1);
-		res->setProperty("authorization", authorizationState());
-		auto *plugin = new DynamicObject();
-		plugin->setProperty("name", "Odin 2");
-		plugin->setProperty("id", "com.TheWaveWarden.Odin2");
-		plugin->setProperty("version", "2.4.1");
-		plugin->setProperty("kind", "instrument");
-		auto *au = new DynamicObject();
-		au->setProperty("type", "aumu");
-		au->setProperty("subtype", "ODIN");
-		au->setProperty("manufacturer", "WAWA");
-		auto *identity = new DynamicObject();
-		identity->setProperty("au", var(au));
-		plugin->setProperty("identity", var(identity));
-		res->setProperty("plugin", var(plugin));
-		res->setProperty("access", presetrelay::accessName(bridgeConfig().access));
-		juce::Array<var> ops;
-		for (auto *o : {"hello", "list", "get", "load", "exportState", "current", "collections", "collection", "entitled", "events", "referenceState", "params"})
-			if (opAllowed(o))
-				ops.add(juce::String(o));
-		res->setProperty("ops", var(ops));
-		res->setProperty("revision", kRevision);
-		auto *counts = new DynamicObject();
-		counts->setProperty("presets", kConnectorCatalogSize);
-		res->setProperty("counts", var(counts));
-		auto *limits = new DynamicObject();
-		limits->setProperty("pageMax", 500);
-		limits->setProperty("timeoutMs", 30000);
-		limits->setProperty("concurrent", 1);
-		if (bridgeConfig().loadsPerMinute > 0)
-			limits->setProperty("loadsPerMinute", bridgeConfig().loadsPerMinute);
-		res->setProperty("limits", var(limits));
-		// DEMO ONLY (spec 7): the fake Organ pack states its rights and policy once, for every preset in it.
-		auto *packRights = new DynamicObject();
-		packRights->setProperty("level", "restricted");
-		packRights->setProperty("pack", kDemoPack);
-		packRights->setProperty("acquire", "https://example.com/odin-demo-pack/buy");
-		auto *packPolicy = new DynamicObject();
-		packPolicy->setProperty("ai", "deny");
-		packPolicy->setProperty("training", "deny");
-		packPolicy->setProperty("render", "ask");
-		auto *demoPack = new DynamicObject();
-		demoPack->setProperty("id", kDemoPack);
-		demoPack->setProperty("name", "Demo Organ Pack (fake)");
-		demoPack->setProperty("rights", var(packRights));
-		demoPack->setProperty("policy", var(packPolicy));
-		juce::Array<var> packs;
-		packs.add(var(demoPack));
-		res->setProperty("packs", var(packs));
-	} else if (op == "list") {
-		const int cursor = juce::jmax(0, (int)req["cursor"]);
-		const int limit = juce::jlimit(1, 500, req.hasProperty("limit") ? (int)req["limit"] : 500);
-		juce::Array<var> presets;
-		int i = cursor;
-		for (; i < kConnectorCatalogSize && presets.size() < limit; ++i)
-			presets.add(presetRecord(i));
-		res->setProperty("presets", var(presets));
-		if (i < kConnectorCatalogSize)
-			res->setProperty("next", juce::String(i));
-		res->setProperty("revision", kRevision);
-	} else if (op == "get") {
-		const int i = indexForId(req["id"].toString());
-		if (i < 0)
-			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
-		var record = presetRecord(i);
-		if (presetrelay::atLeast(bridgeConfig().access, presetrelay::Access::insight)) {
-			// Controller routing is part of the full record only (it needs the preset parsed), not of every row of `list`.
-			if (auto *obj = record.getDynamicObject())
-				obj->setProperty("controls", controlsForPreset(*this, i));
-		}
-		res->setProperty("preset", record);
-	} else if (op == "load" || op == "exportState") {
-		const int i = indexForId(req["id"].toString());
-		if (i < 0)
-			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
-		if (demoNeedsAuthorization()) {
-			var err = errorResponse("needs_authorization", "open the plugin to authorize it");
-			if (auto *e = err["error"].getDynamicObject())
-				e->setProperty("reason", "expired");
-			return juce::JSON::toString(err, true).toStdString();
-		}
-		const bool isExport = (op == "exportState");
-		if (isExport && isDemoRestricted(kConnectorCatalog[i].category))
-			return juce::JSON::toString(errorResponse("denied", "this preset's policy does not allow capture"), true).toStdString();
-		if (!isExport) {
-			// The plugin, not the host, enforces the load limit (spec 3.2).
-			const int wait = loadThrottle().tryUse();
-			if (wait > 0)
-				return juce::JSON::toString(errorResponse("rate_limited", "too many loads; slow down", wait), true).toStdString();
-		}
-		bool ok = true;
-		juce::MemoryBlock exported;
-		runOnMessageThread([&] {
-			if (!isExport) {
-				ok = connectorLoadFactory(i);
-				return;
+struct PresetRelayState {
+	explicit PresetRelayState(OdinAudioProcessor &owner)
+	    : proc(owner), alive(std::make_shared<PresetRelayAlive>()),
+	      catalog("Odin 2", "com.TheWaveWarden.Odin2", relayConfig().access, relayConfig().loadsPerMinute) {
+		alive->state = this;
+		authNeeded = demoNeedsAuthorization();
+		const auto token = alive;
+		const FactoryData &data = factoryData();
+		catalog.kind = "instrument";
+		catalog.version = "2.4.1";
+		catalog.timeoutMs = kTimeoutMs;
+		catalog.packsJson = data.packsJson;
+		catalog.records = [&data] { return data.records; };
+		catalog.collections = [&data] { return data.collections; };
+		catalog.revision = [] { return std::string(kRevision); };
+		catalog.authorizationJson = [] {
+			return demoNeedsAuthorization() ? std::string("{\"state\":\"needed\",\"reason\":\"expired\"}") : std::string("{\"state\":\"ok\"}");
+		};
+		catalog.entitled = [](const std::vector<std::string> &items) {
+			std::map<std::string, std::string> answers;
+			const FactoryData &d = factoryData();
+			for (std::size_t n = 0; n < items.size() && n < kMaxEntitledItems; ++n) {
+				const auto &item = items[n];
+				if (item == kDemoPack) {
+					answers[item] = demoPackOwned() ? "owned" : "not_owned";
+					continue;
+				}
+				const int i = d.indexFor(item);
+				answers[item] = i < 0 ? "unknown" : isDemoRestricted(kFactoryPresets[i].category) && !demoPackOwned() ? "not_owned" : "owned";
 			}
-			// Export without disturbing the live sound: save, load the preset, capture state, restore.
-			juce::MemoryBlock saved;
-			getStateInformation(saved);
-			const auto previousId = m_connector_current_id;
-			m_connector_quiet = true;   // borrowing the engine: do not report these loads as preset changes
-			ok = connectorLoadFactory(i);
-			if (ok)
-				getStateInformation(exported);
-			setStateInformation(saved.getData(), (int)saved.getSize());
-			m_connector_quiet = false;
-			m_connector_current_id = previousId;
-		});
-		if (!ok)
-			return juce::JSON::toString(errorResponse("failed", "could not load preset"), true).toStdString();
-		if (isExport) {
-			res->setProperty("stateKind", "au.fullState/juce-getStateInformation");
-			res->setProperty("state", juce::Base64::toBase64(exported.getData(), exported.getSize()));
-		}
-	} else if (op == "referenceState") {
-		// A small pointer to the factory sound (spec 6, Appendix E.1). setStateInformation understands it, so a host's saved patch reopens on this sound
-		// without containing it. It carries the id only: no parameters, no program.
-		const auto id = req["id"].toString();
-		const int i = indexForId(id);
-		if (i < 0)
-			return juce::JSON::toString(errorResponse("not_found", "no such preset"), true).toStdString();
-		if (demoNeedsAuthorization()) {
-			var err = errorResponse("needs_authorization", "open the plugin to authorize it");
-			if (auto *e = err["error"].getDynamicObject())
-				e->setProperty("reason", "expired");
-			return juce::JSON::toString(err, true).toStdString();
-		}
-		const juce::String payload = juce::String(kReferenceStateMagic) + id;
-		res->setProperty("stateKind", "odin2.presetrelay.ref/1");
-		res->setProperty("state", juce::Base64::toBase64(payload.toRawUTF8(), payload.getNumBytesAsUTF8()));
-		res->setProperty("portability", "reference");
-	} else if (op == "collections" || op == "collection") {
-		// Factory categories double as collections.
-		juce::StringArray cats;
-		for (int i = 0; i < kConnectorCatalogSize; ++i)
-			cats.addIfNotAlreadyThere(juce::String(kConnectorCatalog[i].category));
-		if (op == "collections") {
-			juce::Array<var> list;
-			for (auto &c : cats) {
-				auto *o = new DynamicObject();
-				o->setProperty("id", "category/" + c);
-				o->setProperty("name", c);
-				o->setProperty("kind", "factory");
-				list.add(var(o));
-			}
-			res->setProperty("collections", var(list));
-		} else {
-			const auto id = req["id"].toString();
-			if (!id.startsWith("category/") || !cats.contains(id.fromFirstOccurrenceOf("category/", false, false)))
-				return juce::JSON::toString(errorResponse("not_found", "no such collection"), true).toStdString();
-			const auto name = id.fromFirstOccurrenceOf("category/", false, false);
-			juce::Array<var> ids;
-			for (int i = 0; i < kConnectorCatalogSize; ++i)
-				if (juce::String(kConnectorCatalog[i].category) == name)
-					ids.add(presetRecord(i)["id"]);
-			auto *o = new DynamicObject();
-			o->setProperty("id", id);
-			o->setProperty("name", name);
-			o->setProperty("kind", "factory");
-			o->setProperty("presetIds", var(ids));
-			res->setProperty("collection", var(o));
-		}
-	} else if (op == "entitled") {
-		// Accepts "packs":[...] or "ids":[...]; answers per item. Local answer only, never sent anywhere.
-		auto *answers = new DynamicObject();
-		auto answerFor = [&](const juce::String &pack) { return juce::String(pack == kDemoPack ? (demoPackOwned() ? "owned" : "not_owned") : "unknown"); };
-		if (auto *packs = req["packs"].getArray())
-			for (auto &p : *packs) answers->setProperty(p.toString(), answerFor(p.toString()));
-		if (auto *ids = req["ids"].getArray())
-			for (auto &id : *ids) {
-				const int i = indexForId(id.toString());
-				answers->setProperty(id.toString(), i < 0 ? juce::String("unknown") : isDemoRestricted(kConnectorCatalog[i].category) ? answerFor(kDemoPack) : juce::String("owned"));
-			}
-		res->setProperty("entitled", var(answers));
-	} else if (op == "events") {
-		// Pull model (spec 6): `since` is the sequence number of the last event the host saw; omit it the first time.
-		const long long since = req.hasProperty("since") ? (long long)req["since"].toString().getLargeIntValue() : -1;
-		juce::Array<var> events;
-		long long last = 0;
+			return answers;
+		};
+		catalog.runLoad = [](const std::function<LoadOutcome()> &job) { return onMessageThread(job); };
+		catalog.load = [token](const std::string &id) { return guarded(token, [&](PresetRelayState &s) { return s.loadById(id); }); };
+		catalog.current = [token] {
+			presetrelay::CurrentSound c;
+			guarded(token, [&](PresetRelayState &s) {
+				c = s.currentSound();
+				return LoadOutcome::ok();
+			});
+			return c;
+		};
+		catalog.referenceState = [token](const std::string &id) {
+			presetrelay::ReferenceState r;
+			r.outcome = guarded(token, [&](PresetRelayState &s) { return s.referenceFor(id, r); });
+			return r;
+		};
+	}
+
+	~PresetRelayState() {
 		{
-			std::lock_guard<std::mutex> g(m_connector_events_mutex);
-			last = m_connector_event_seq;
-			if (since >= 0)   // the first call only establishes the cursor, so it does not replay old history
-				for (const auto &e : m_connector_events)
-					if (e.seq > since && events.size() < 100) {
-						auto *o = new DynamicObject();
-						o->setProperty("type", juce::String(e.type));
-						if (!e.id.empty()) o->setProperty("id", juce::String(juce::CharPointer_UTF8(e.id.c_str())));
-						if (e.type == "authorizationChanged") o->setProperty("state", juce::String(e.name));   // the demo keeps the state in `name`
-						else if (!e.name.empty()) o->setProperty("name", juce::String(juce::CharPointer_UTF8(e.name.c_str())));
-						events.add(var(o));
-					}
+			std::lock_guard<std::mutex> g(alive->lock);   // waits for a job that is running now
+			alive->state = nullptr;
 		}
-		res->setProperty("events", var(events));
-		res->setProperty("next", juce::String(last));
-	} else if (op == "params") {
+		catalog.shutdown();
+	}
+
+	// Runs f on the live state if the plugin still exists. Holds the lock for the whole call, so the plugin cannot be destroyed under it.
+	template <class F>
+	static LoadOutcome guarded(const std::shared_ptr<PresetRelayAlive> &token, F &&f) {
+		std::lock_guard<std::mutex> g(token->lock);
+		if (token->state == nullptr)
+			return LoadOutcome::failed("the plugin is closing");
+		return f(*token->state);
+	}
+
+	OdinAudioProcessor &proc;
+	std::shared_ptr<PresetRelayAlive> alive;
+	presetrelay::Catalog catalog;
+	std::atomic<bool> authNeeded{false};
+	std::mutex soundLock;   // guards currentId, loadingId and baseline
+	std::string currentId, loadingId;
+	std::map<std::string, std::string> baseline;
+	bool haveBaseline = false;
+	std::mutex customLock;   // one exportState, params or controls build at a time
+
+	// Messages from here on run on the message thread, inside `guarded`.
+	LoadOutcome checkAllowed(int index) {
+		if (demoNeedsAuthorization())
+			return LoadOutcome::needsAuthorization("expired");
+		if (isDemoRestricted(kFactoryPresets[index].category) && !demoPackOwned())
+			return LoadOutcome::notEntitled();
+		return LoadOutcome::ok();
+	}
+
+	LoadOutcome loadById(const std::string &id) {
+		const int i = factoryData().indexFor(id);
+		if (i < 0)
+			return LoadOutcome::notFound();
+		if (auto denied = checkAllowed(i); denied.kind != LoadOutcome::Ok)
+			return denied;
+		return loadIndex(i);
+	}
+
+	LoadOutcome loadIndex(int index) {
+		const auto data = getFactoryPresetBinaryData(kFactoryPresets[index].name);
+		if (data.first == nullptr)
+			return LoadOutcome::failed("the preset data is missing");
+		try {
+			juce::MemoryInputStream stream(data.first, (size_t)data.second, false);
+			const auto tree = juce::ValueTree::readFromStream(stream);
+			if (!tree.isValid())
+				return LoadOutcome::failed("the preset data is unreadable");
+			{
+				std::lock_guard<std::mutex> g(soundLock);
+				loadingId = idFor(index);   // the load below reports this id, not a guess from the name
+			}
+			struct Reset {
+				PresetRelayState &s;
+				~Reset() {
+					std::lock_guard<std::mutex> g(s.soundLock);
+					s.loadingId.clear();
+				}
+			} reset{*this};
+			// A factory sound carries no tuning, so it plays in standard tuning, as when a host restores a state without one.
+			proc.m_tuning = Tunings::Tuning(Tunings::evenTemperament12NoteScale(), Tunings::tuneNoteTo(60, Tunings::MIDI_0_FREQ * 32.0));
+			proc.applyLoadedPatch(tree);
+			return LoadOutcome::ok();
+		} catch (...) {
+			return LoadOutcome::failed("the preset could not be loaded");
+		}
+	}
+
+	presetrelay::CurrentSound currentSound() {
+		presetrelay::CurrentSound c;
+		const auto now = soundSnapshot(proc.m_value_tree.copyState());
+		std::lock_guard<std::mutex> g(soundLock);
+		if (!haveBaseline) {   // nothing was loaded since this instance started: what is there now counts as untouched
+			baseline = now;
+			haveBaseline = true;
+		}
+		c.id = currentId;
+		c.modified = now != baseline;
+		const int i = factoryData().indexFor(currentId);
+		if (i >= 0)
+			c.rightsJson = rightsJsonFor(i);
+		return c;
+	}
+
+	LoadOutcome referenceFor(const std::string &id, presetrelay::ReferenceState &out) {
+		const int i = factoryData().indexFor(id);
+		if (i < 0)
+			return LoadOutcome::notFound();
+		if (auto denied = checkAllowed(i); denied.kind != LoadOutcome::Ok)
+			return denied;
+		// A small pointer to the factory sound (spec 6, Appendix E.1). setStateInformation understands it, so a host's saved patch reopens on this
+		// sound without containing it. It carries the id only: no parameters, no program.
+		const std::string payload = std::string(kReferenceStateMagic) + id;
+		out.stateBase64 = juce::Base64::toBase64(payload.data(), payload.size()).toStdString();
+		out.stateKind = "odin2.presetrelay.ref/1";
+		return LoadOutcome::ok();
+	}
+
+	void postLoadFailed(const std::string &id, const std::string &code, const std::string &message) {
+		catalog.events.post("{\"type\":\"loadFailed\",\"id\":\"" + presetrelay::jsonEscape(id) + "\",\"error\":" + errorEventBody(code, message));
+	}
+
+	// A saved reference state: loads that factory sound. Anything it cannot load keeps the current sound and is reported as an event. True
+	// when the bytes were a reference state, so the XML reader never sees them.
+	bool restoreReference(const void *data, int sizeInBytes) {
+		const int n = (int)std::strlen(kReferenceStateMagic);
+		if (data == nullptr || sizeInBytes <= n || std::memcmp(data, kReferenceStateMagic, (size_t)n) != 0)
+			return false;
+		const std::string id((const char *)data + n, (size_t)std::min(sizeInBytes - n, 513));
+		const int i = factoryData().indexFor(id);
+		if (i < 0) {
+			postLoadFailed(id, "not_found", "no such preset");
+			return true;
+		}
+		const auto token = alive;
+		const LoadOutcome r = onMessageThread([token, i] {
+			return guarded(token, [&](PresetRelayState &s) {
+				if (auto denied = s.checkAllowed(i); denied.kind != LoadOutcome::Ok)
+					return denied;
+				return s.loadIndex(i);
+			});
+		});
+		if (r.kind != LoadOutcome::Ok) {
+			const char *code = r.kind == LoadOutcome::NeedsAuthorization ? "needs_authorization" : r.kind == LoadOutcome::NotEntitled ? "not_entitled" : r.kind == LoadOutcome::Busy ? "busy" : "failed";
+			postLoadFailed(id, code, "the saved sound was not loaded");
+		}
+		return true;
+	}
+
+	// Called at the end of readPatch: remembers what is loaded and tells `events`. A load the relay made itself knows its id; one made from
+	// Odin's own browser is matched to the catalog by patch name when that name is unique, and otherwise has no id.
+	void patchLoaded(const juce::ValueTree &patch) {
+		const juce::String name = patch.getChildWithName("misc")["patch_name"].toString();
+		const auto snapshot = soundSnapshot(proc.m_value_tree.copyState());
+		std::string id;
+		{
+			std::lock_guard<std::mutex> g(soundLock);
+			id = loadingId;
+			if (id.empty() && name.isNotEmpty()) {
+				const auto it = factoryData().byName.find(name.toStdString());
+				if (it != factoryData().byName.end() && it->second.first == 1)
+					id = idFor(it->second.second);
+			}
+			currentId = id;
+			baseline = snapshot;
+			haveBaseline = true;
+		}
+		if (!id.empty())
+			catalog.events.post("{\"type\":\"presetChanged\",\"id\":\"" + presetrelay::jsonEscape(id) + "\",\"name\":\"" + presetrelay::jsonEscape(name.substring(0, 64).toStdString()) + "\"}");
+	}
+
+	// The factory sound as getStateInformation would return it after a load, built from the preset file without touching the live sound: the
+	// init patch overlaid with the preset the way readPatch does, standard tuning, no MIDI mappings of the user.
+	bool buildFactoryState(int index, juce::MemoryBlock &out) {
+		const auto data = getFactoryPresetBinaryData(kFactoryPresets[index].name);
+		if (data.first == nullptr)
+			return false;
+		juce::MemoryInputStream presetStream(data.first, (size_t)data.second, false);
+		auto patch = juce::ValueTree::readFromStream(presetStream).createCopy();
+		juce::MemoryInputStream initStream(BinaryData::init_patch_odin, BinaryData::init_patch_odinSize, false);
+		auto state = juce::ValueTree::readFromStream(initStream).createCopy();
+		if (!patch.isValid() || !state.isValid())
+			return false;
+		proc.migratePatch(patch);
+		proc.migratePatch(state);
+		static const char *const sections[] = {"draw", "osc", "fx", "lfo", "misc", "mod"};
+		for (auto *section : sections) {
+			auto to = state.getChildWithName(section);
+			const auto from = patch.getChildWithName(section);
+			if (!to.isValid() || !from.isValid()) continue;
+			for (int p = 0; p < from.getNumProperties(); ++p) {
+				const auto name = from.getPropertyName(p);
+				to.setProperty(name, from.getProperty(name), nullptr);
+			}
+		}
+		for (int i = 0; i < patch.getNumChildren(); ++i) {
+			const auto from = patch.getChild(i);
+			if (from.getNumProperties() != 2) continue;   // a parameter has a name and a value
+			const juce::String id = from.getProperty(from.getPropertyName(0)).toString();
+			if (!proc.checkLoadParameter(id)) continue;
+			auto *parameter = proc.m_value_tree.getParameter(id);
+			if (parameter == nullptr) continue;
+			auto to = state.getChildWithProperty(juce::Identifier("id"), id);
+			if (!to.isValid()) continue;
+			// the value the live parameter would hold: clamped and stepped by its own range, as setting it does
+			const float value = parameter->convertFrom0to1(juce::jlimit(0.0f, 1.0f, parameter->convertTo0to1((float)(double)from.getProperty(from.getPropertyName(1)))));
+			to.setProperty("value", (double)value, nullptr);
+		}
+		const std::unique_ptr<juce::XmlElement> xml(state.createXml());
+		if (xml == nullptr)
+			return false;
+		proc.copyXmlToBinary(*xml, out);
+		return true;
+	}
+
+	bool shares(presetrelay::Access level) const { return catalog.isEnabled() && presetrelay::atLeast(catalog.access(), level); }
+
+	std::string exportReply(const std::string &request) {
+		std::string id;
+		if (presetrelay::mini::readText(request, "id", id) != presetrelay::mini::Presence::ok || id.empty() || id.size() > 512 || id.find('\0') != std::string::npos)
+			return presetrelay::errorReply("bad_request", "exportState needs an id of 1 to 512 bytes");
+		const int i = factoryData().indexFor(id);
+		if (i < 0)
+			return presetrelay::errorReply("not_found", "no such preset");
+		if (demoNeedsAuthorization())
+			return presetrelay::errorReply("needs_authorization", "open the plugin to authorize it", 0, "expired");
+		if (isDemoRestricted(kFactoryPresets[i].category))
+			return presetrelay::errorReply("denied", "this preset's policy does not allow capture");
+		juce::MemoryBlock state;
+		{
+			std::lock_guard<std::mutex> g(customLock);
+			if (!buildFactoryState(i, state))
+				return presetrelay::errorReply("failed", "could not build the state");
+		}
+		auto *res = new DynamicObject();
+		var out(res);
+		res->setProperty("ok", true);
+		res->setProperty("stateKind", "au.fullState/juce-getStateInformation");
+		res->setProperty("state", juce::Base64::toBase64(state.getData(), state.getSize()));
+		return toJson(out);
+	}
+
+	std::string paramsReply() {
+		std::lock_guard<std::mutex> g(customLock);
+		auto *res = new DynamicObject();
+		var out(res);
+		res->setProperty("ok", true);
 		juce::Array<var> parameters;
-		for (auto *p : getParameters()) {
+		for (auto *p : proc.getParameters()) {
 			auto *pid = dynamic_cast<juce::AudioProcessorParameterWithID *>(p);
 			if (!pid) continue;
 			auto *o = new DynamicObject();
@@ -644,25 +735,86 @@ std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 		macros.add("xy_x");
 		macros.add("xy_y");
 		res->setProperty("macros", var(macros));
-	} else if (op == "current") {
-		res->setProperty("authorization", authorizationState());
-		if (!m_connector_current_id.empty()) {
-			res->setProperty("id", juce::String(m_connector_current_id));
-			// Spec 7.1: tell the host the rights of what is loaded now (the demo pack is restricted), so it can keep a protected sound's recipe away from outside services.
-			const int i = indexForId(juce::String(m_connector_current_id));
-			if (i >= 0) {
-				auto *rights = new DynamicObject();
-				if (isDemoRestricted(kConnectorCatalog[i].category)) {
-					rights->setProperty("level", "restricted");
-					rights->setProperty("pack", kDemoPack);
-				} else {
-					rights->setProperty("level", "free");
-				}
-				res->setProperty("rights", var(rights));
-			}
-		}
-	} else {
-		return juce::JSON::toString(errorResponse("unsupported", "unknown op: " + op), true).toStdString();
+		return toJson(out);
 	}
-	return juce::JSON::toString(out, true).toStdString();
+
+	// What the catalog leaves out: the plugin's identity and the ops it handles itself.
+	std::string completeHello(const std::string &reply) {
+		var v = juce::JSON::parse(juce::String::fromUTF8(reply.c_str()));
+		auto *obj = v.getDynamicObject();
+		if (obj == nullptr || !(bool)v["ok"])
+			return reply;
+		if (auto *plugin = v["plugin"].getDynamicObject()) {
+			auto *au = new DynamicObject();
+			au->setProperty("type", "aumu");
+			au->setProperty("subtype", "ODIN");
+			au->setProperty("manufacturer", "WAWA");
+			auto *identity = new DynamicObject();
+			identity->setProperty("au", var(au));
+			plugin->setProperty("identity", var(identity));
+		}
+		if (auto *ops = v["ops"].getArray()) {
+			if (shares(presetrelay::Access::insight)) ops->add("params");
+			if (shares(presetrelay::Access::open)) ops->add("exportState");
+		}
+		return toJson(v);
+	}
+
+	// Controller routing is part of the full record only (it needs the preset parsed), not of every row of `list`.
+	std::string completeGet(const std::string &request, const std::string &reply) {
+		std::string id;
+		presetrelay::mini::readText(request, "id", id);
+		const int i = factoryData().indexFor(id);
+		var v = juce::JSON::parse(juce::String::fromUTF8(reply.c_str()));
+		auto *record = v["preset"].getDynamicObject();
+		if (i < 0 || record == nullptr)
+			return reply;
+		{
+			std::lock_guard<std::mutex> g(customLock);
+			record->setProperty("controls", controlsForPreset(proc, i));
+		}
+		return toJson(v);
+	}
+
+	std::string handle(const std::string &request) {
+		try {
+			// DEMO (spec 6): authorization is plugin-wide, so every instance reports a change in its own `events`; this instance notices the marker file appear or disappear.
+			const bool needed = demoNeedsAuthorization();
+			if (authNeeded.exchange(needed) != needed)
+				catalog.events.post(std::string("{\"type\":\"authorizationChanged\",\"state\":\"") + (needed ? "needed" : "ok") + "\"}");
+
+			std::string op;
+			const bool wellFormed = request.size() <= presetrelay::kMaxRequestBytes && presetrelay::mini::isJsonObject(request) &&
+			                        presetrelay::mini::readText(request, "op", op) == presetrelay::mini::Presence::ok;
+			if (wellFormed && op == "exportState" && shares(presetrelay::Access::open))
+				return exportReply(request);
+			if (wellFormed && op == "params" && shares(presetrelay::Access::insight))
+				return paramsReply();
+			std::string reply = catalog.handleRequest(request);
+			if (wellFormed && op == "hello")
+				return completeHello(reply);
+			if (wellFormed && op == "get" && shares(presetrelay::Access::insight))
+				return completeGet(request, reply);
+			return reply;
+		} catch (...) {
+			return presetrelay::errorReply("failed", "internal error");
+		}
+	}
+};
+
+PresetRelayState &OdinAudioProcessor::relay() {
+	std::call_once(m_relay_once, [this] { m_relay = std::make_shared<PresetRelayState>(*this); });
+	return *m_relay;
+}
+
+std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
+	return relay().handle(requestJson);
+}
+
+void OdinAudioProcessor::connectorPatchLoaded(const juce::ValueTree &patch) {
+	relay().patchLoaded(patch);
+}
+
+bool OdinAudioProcessor::connectorRestoreReference(const void *data, int sizeInBytes) {
+	return relay().restoreReference(data, sizeInBytes);
 }
