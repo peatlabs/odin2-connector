@@ -834,6 +834,11 @@ std::string OdinAudioProcessor::stateMarkerJson() {
 	return relay().catalog.stateMarkerJson();
 }
 
+// Same any-thread, non-blocking rules as stateMarkerJson; empty when no catalog sound is known (a browser load whose patch name is not unique has no id).
+std::string OdinAudioProcessor::currentSoundName() {
+	return relay().catalog.currentSoundName();
+}
+
 std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {
 	return relay().handle(requestJson);
 }

@@ -1,4 +1,4 @@
 # SHA-256 of the PresetRelay helper files this project uses. Written by pin-helpers.py; commit it. Review any change to these files before re-pinning.
-6f0beca04053c0df4ed971f09100dfc487596dba303f7ea2193683fca553879b  PresetRelay.h
+d357b8adcdb3cf1e2f3d2d09f50846c6cdff45fc6604dc3c4c3600798a92fe62  PresetRelay.h
 c716adf7694c2e5a0c01819d8b431a957311b19e105127d6c295e8253d145dd3  PresetRelay_AU.h
-feca1c212583dd8d8e1e3e91efe80d1082cc01937077674c6f23ad5082783093  PresetRelayCatalog.h
+0805a4b5e9fe641f1f319f90d65d69d24eda1e6f9898a9467cf711204c50071e  PresetRelayCatalog.h
