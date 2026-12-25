@@ -835,8 +835,8 @@ std::string OdinAudioProcessor::stateMarkerJson() {
 }
 
 // Same any-thread, non-blocking rules as stateMarkerJson; empty when no catalog preset is known (a browser load whose patch name is not unique has no id).
-std::string OdinAudioProcessor::currentPresetName() {
-	return relay().catalog.currentPresetName();
+std::string OdinAudioProcessor::relayPresetName() {
+	return relay().catalog.relayPresetName();
 }
 
 std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {

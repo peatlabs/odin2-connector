@@ -46,7 +46,7 @@ Restore: the marker is not read. A restored state (including a `PRREF1` referenc
 Turn it off: set `catalog.stateMarker = false` in `Source/PresetRelayOdin.cpp`, or remove the state marker hunk from `patches/juce-au-presetrelay-hook.patch` (the plugin then saves exactly the state it saved before).
 
 ## Preset name
-The patched AU wrapper asks `OdinAudioProcessor::currentPresetName()` (`Source/PresetRelayOdin.cpp`, forwarding to `Catalog::currentPresetName()`) and sets the Audio Unit's current preset (`kAudioUnitProperty_PresentPreset`, number -1) to that name; the state dictionary's `name` key carries it too (spec Appendix E.5). It runs when a host saves state or reads the current preset, on any thread, without a main-thread hop or waiting.
+The patched AU wrapper asks `OdinAudioProcessor::relayPresetName()` (`Source/PresetRelayOdin.cpp`, forwarding to `Catalog::relayPresetName()`) and sets the Audio Unit's current preset (`kAudioUnitProperty_PresentPreset`, number -1) to that name; the state dictionary's `name` key carries it too (spec Appendix E.5). It runs when a host saves state or reads the current preset, on any thread, without a main-thread hop or waiting.
 
 - The name is the catalog record's name for the preset the plugin tracks as loaded (the same tracking as the state marker). It is empty, and the plugin keeps its ordinary name, when no catalog preset is known: a user patch, a relay load in progress, or a browser load whose patch name is not unique (it has no id, so no name).
 - The name may stay after the user edits parameters; the marker's `modified` says so.
