@@ -297,9 +297,9 @@ const FactoryData &factoryData() {
 	return d;
 }
 
-// The parts of the live sound that a user edit changes, as text, so two moments can be compared. Performance controls, the host tempo and the
+// The parts of the live preset that a user edit changes, as text, so two moments can be compared. Performance controls, the host tempo and the
 // version stamps that loading rewrites are left out.
-std::map<std::string, std::string> soundSnapshot(const juce::ValueTree &state) {
+std::map<std::string, std::string> presetSnapshot(const juce::ValueTree &state) {
 	std::map<std::string, std::string> out;
 	static const char *const sections[] = {"draw", "osc", "fx", "lfo", "misc", "mod"};
 	for (int i = 0; i < state.getNumChildren(); ++i) {
@@ -466,8 +466,8 @@ struct PresetRelayState {
 		// `current` runs on the message thread for the relay op and on the thread that saves state for the state marker, so it never hops and
 		// never waits there: when the state is busy (a load holds it) the marker is left out.
 		catalog.current = [token] {
-			presetrelay::CurrentSound c;
-			auto read = [&](PresetRelayState &s) { c = s.currentSound(); };
+			presetrelay::CurrentPreset c;
+			auto read = [&](PresetRelayState &s) { c = s.currentPreset(); };
 			if (juce::MessageManager::getInstance()->isThisTheMessageThread())
 				guarded(token, [&](PresetRelayState &s) {
 					read(s);
@@ -515,11 +515,11 @@ struct PresetRelayState {
 	std::shared_ptr<PresetRelayAlive> alive;
 	presetrelay::Catalog catalog;
 	std::atomic<bool> authNeeded{false};
-	std::mutex soundLock;   // guards currentId, loadingId and baseline
+	std::mutex presetLock;   // guards currentId, loadingId and baseline
 	std::string currentId, loadingId;
 	std::map<std::string, std::string> baseline;
 	bool haveBaseline = false;
-	bool baselineKnown = true;   // false when the loaded sound was matched to the catalog by name: edits before that are unknown
+	bool baselineKnown = true;   // false when the loaded preset was matched to the catalog by name: edits before that are unknown
 	std::mutex customLock;   // one exportState, params or controls build at a time
 
 	// Messages from here on run on the message thread, inside `guarded`.
@@ -550,17 +550,17 @@ struct PresetRelayState {
 			if (!tree.isValid())
 				return LoadOutcome::failed("the preset data is unreadable");
 			{
-				std::lock_guard<std::mutex> g(soundLock);
+				std::lock_guard<std::mutex> g(presetLock);
 				loadingId = idFor(index);   // the load below reports this id, not a guess from the name
 			}
 			struct Reset {
 				PresetRelayState &s;
 				~Reset() {
-					std::lock_guard<std::mutex> g(s.soundLock);
+					std::lock_guard<std::mutex> g(s.presetLock);
 					s.loadingId.clear();
 				}
 			} reset{*this};
-			// A factory sound carries no tuning, so it plays in standard tuning, as when a host restores a state without one.
+			// A factory preset carries no tuning, so it plays in standard tuning, as when a host restores a state without one.
 			proc.m_tuning = Tunings::Tuning(Tunings::evenTemperament12NoteScale(), Tunings::tuneNoteTo(60, Tunings::MIDI_0_FREQ * 32.0));
 			proc.applyLoadedPatch(tree);
 			return LoadOutcome::ok();
@@ -569,10 +569,10 @@ struct PresetRelayState {
 		}
 	}
 
-	presetrelay::CurrentSound currentSound() {
-		presetrelay::CurrentSound c;
-		const auto now = soundSnapshot(proc.m_value_tree.copyState());
-		std::lock_guard<std::mutex> g(soundLock);
+	presetrelay::CurrentPreset currentPreset() {
+		presetrelay::CurrentPreset c;
+		const auto now = presetSnapshot(proc.m_value_tree.copyState());
+		std::lock_guard<std::mutex> g(presetLock);
 		if (!haveBaseline) {   // nothing was loaded since this instance started: what is there now counts as untouched
 			baseline = now;
 			haveBaseline = true;
@@ -592,8 +592,8 @@ struct PresetRelayState {
 			return LoadOutcome::notFound();
 		if (auto denied = checkAllowed(i); denied.kind != LoadOutcome::Ok)
 			return denied;
-		// A small pointer to the factory sound (spec 6, Appendix E.1). setStateInformation understands it, so a host's saved patch reopens on this
-		// sound without containing it. It carries the id only: no parameters, no program.
+		// A small pointer to the factory preset (spec 6, Appendix E.1). setStateInformation understands it, so a host's saved patch reopens on this
+		// preset without containing it. It carries the id only: no parameters, no program.
 		const std::string payload = std::string(kReferenceStateMagic) + id;
 		out.stateBase64 = juce::Base64::toBase64(payload.data(), payload.size()).toStdString();
 		out.stateKind = "odin2.presetrelay.ref/1";
@@ -604,7 +604,7 @@ struct PresetRelayState {
 		catalog.events.post("{\"type\":\"loadFailed\",\"id\":\"" + presetrelay::jsonEscape(id) + "\",\"error\":" + errorEventBody(code, message));
 	}
 
-	// A saved reference state: loads that factory sound. Anything it cannot load keeps the current sound and is reported as an event. True
+	// A saved reference state: loads that factory preset. Anything it cannot load keeps the current preset and is reported as an event. True
 	// when the bytes were a reference state, so the XML reader never sees them.
 	bool restoreReference(const void *data, int sizeInBytes) {
 		const int n = (int)std::strlen(kReferenceStateMagic);
@@ -626,7 +626,7 @@ struct PresetRelayState {
 		});
 		if (r.kind != LoadOutcome::Ok) {
 			const char *code = r.kind == LoadOutcome::NeedsAuthorization ? "needs_authorization" : r.kind == LoadOutcome::NotEntitled ? "not_entitled" : r.kind == LoadOutcome::Busy ? "busy" : "failed";
-			postLoadFailed(id, code, "the saved sound was not loaded");
+			postLoadFailed(id, code, "the saved preset was not loaded");
 		}
 		return true;
 	}
@@ -635,12 +635,12 @@ struct PresetRelayState {
 	// Odin's own browser is matched to the catalog by patch name when that name is unique, and otherwise has no id.
 	void patchLoaded(const juce::ValueTree &patch) {
 		const juce::String name = patch.getChildWithName("misc")["patch_name"].toString();
-		const auto snapshot = soundSnapshot(proc.m_value_tree.copyState());
+		const auto snapshot = presetSnapshot(proc.m_value_tree.copyState());
 		std::string id;
 		{
-			std::lock_guard<std::mutex> g(soundLock);
+			std::lock_guard<std::mutex> g(presetLock);
 			id = loadingId;
-			baselineKnown = !id.empty();   // only a relay load knows the sound it started from
+			baselineKnown = !id.empty();   // only a relay load knows the preset it started from
 			if (id.empty() && name.isNotEmpty()) {
 				const auto it = factoryData().byName.find(name.toStdString());
 				if (it != factoryData().byName.end() && it->second.first == 1)
@@ -654,7 +654,7 @@ struct PresetRelayState {
 			catalog.events.post("{\"type\":\"presetChanged\",\"id\":\"" + presetrelay::jsonEscape(id) + "\",\"name\":\"" + presetrelay::jsonEscape(name.substring(0, 64).toStdString()) + "\"}");
 	}
 
-	// The factory sound as getStateInformation would return it after a load, built from the preset file without touching the live sound: the
+	// The factory preset as getStateInformation would return it after a load, built from the preset file without touching the live preset: the
 	// init patch overlaid with the preset the way readPatch does, standard tuning, no MIDI mappings of the user.
 	bool buildFactoryState(int index, juce::MemoryBlock &out) {
 		const auto data = getFactoryPresetBinaryData(kFactoryPresets[index].name);
@@ -834,9 +834,9 @@ std::string OdinAudioProcessor::stateMarkerJson() {
 	return relay().catalog.stateMarkerJson();
 }
 
-// Same any-thread, non-blocking rules as stateMarkerJson; empty when no catalog sound is known (a browser load whose patch name is not unique has no id).
-std::string OdinAudioProcessor::currentSoundName() {
-	return relay().catalog.currentSoundName();
+// Same any-thread, non-blocking rules as stateMarkerJson; empty when no catalog preset is known (a browser load whose patch name is not unique has no id).
+std::string OdinAudioProcessor::currentPresetName() {
+	return relay().catalog.currentPresetName();
 }
 
 std::string OdinAudioProcessor::handleRequest(const std::string &requestJson) {

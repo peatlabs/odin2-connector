@@ -71,6 +71,7 @@ target_compile_definitions(Odin2
     JUCE_WEB_BROWSER=0
     JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_DISPLAY_SPLASH_SCREEN=0
+    PRESETRELAY_JUCE_HOOK=1
 )
 
 # ==================== PresetRelay discovery (spec 3.3) =======================

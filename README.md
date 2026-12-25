@@ -1,4 +1,4 @@
-> **Experimental fork.** This branch adds an optional PresetRelay relay (a way for the plugin to share its sound catalog with host apps). It is work in progress; the spec link is coming. Not an official release.
+> **Experimental fork.** This branch adds an optional PresetRelay relay (a way for the plugin to share its preset catalog with host apps). It is work in progress; the spec is at https://github.com/peatlabs/PresetRelay. The project page is https://peatlabs.dev/presetrelay/. Not an official release.
 
 |Master|Devel|
 |---|---|

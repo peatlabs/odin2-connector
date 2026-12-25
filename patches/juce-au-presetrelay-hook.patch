@@ -2,14 +2,19 @@ diff --git a/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm b/modules/ju
 index 3759d5d..a242fd5 100644
 --- a/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm
 +++ b/modules/juce_audio_plugin_client/AU/juce_AU_Wrapper.mm
-@@ -87,6 +87,105 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
+@@ -87,6 +87,110 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
  #include <juce_audio_processors/format_types/juce_LegacyAudioParameter.cpp>
  #include <juce_audio_processors/format_types/juce_AU_Shared.h>
  
-+// PresetRelay hook (optional): active only if the plugin's include path has PresetRelay.h.
-+#if __has_include(<PresetRelay.h>)
-+ #include <PresetRelay.h>
-+ #include <PresetRelay_AU.h>
++// PresetRelay hook (optional): compiled in only when the plugin defines PRESETRELAY_JUCE_HOOK=1 and has the helper on its path.
++#if defined(PRESETRELAY_JUCE_HOOK) && PRESETRELAY_JUCE_HOOK
++ #if __has_include(<PresetRelay.h>)
++  #include <PresetRelay.h>
++  #include <PresetRelay_AU.h>
++ #else
++  #define PRESETRELAY_WITH_AU 1
++  #include <PresetRelay.hpp>
++ #endif
 + #include <mutex>
 + #include <string>
 + #define JUCE_PRESET_BRIDGE 1
@@ -108,7 +113,7 @@ index 3759d5d..a242fd5 100644
  //==============================================================================
  using namespace juce;
  
-@@ -117,6 +216,9 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
+@@ -117,6 +221,9 @@ Agreement and JUCE Privacy Policy (both effective as of the 16th June 2020).
      }
  
      std::unique_ptr<AudioProcessor> juceFilter;
@@ -118,7 +123,7 @@ index 3759d5d..a242fd5 100644
  };
  
  //==============================================================================
-@@ -460,6 +562,15 @@ ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
+@@ -460,6 +567,15 @@ ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
                      outWritable = false;
                      return noErr;
  
@@ -134,7 +139,7 @@ index 3759d5d..a242fd5 100644
                  default: break;
              }
          }
-@@ -476,6 +587,51 @@ ComponentResult GetProperty (AudioUnitPropertyID inID,
+@@ -476,6 +592,51 @@ ComponentResult GetProperty (AudioUnitPropertyID inID,
          {
              switch (inID)
              {
@@ -186,7 +191,7 @@ index 3759d5d..a242fd5 100644
                  case kAudioUnitProperty_ParameterClumpName:
  
                      if (auto* clumpNameInfo = (AudioUnitParameterNameInfo*) outData)
-@@ -622,6 +778,19 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
+@@ -622,6 +783,19 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
          {
              switch (inID)
              {
@@ -206,12 +211,12 @@ index 3759d5d..a242fd5 100644
                 #if JucePlugin_ProducesMidiOutput || JucePlugin_IsMidiEffect
                  case kAudioUnitProperty_MIDIOutputCallback:
                      if (inDataSize < sizeof (AUMIDIOutputCallbackStruct))
-@@ -695,9 +864,57 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
+@@ -695,9 +869,58 @@ ComponentResult SetProperty (AudioUnitPropertyID inID,
          return MusicDeviceBase::SetProperty (inID, inScope, inElement, inData, inDataSize);
      }
  
 +   #if JUCE_PRESET_BRIDGE
-+    // Shows the loaded catalog sound's name through the ordinary current preset (spec E.5): AUBase answers
++    // Shows the loaded catalog preset's name through the ordinary current preset (spec E.5): AUBase answers
 +    // kAudioUnitProperty_PresentPreset and writes the ClassInfo "name" from its own current preset. Does nothing when the
 +    // plugin reports no name or the base class already holds it; the factory preset list and restore are untouched.
 +    // NewCustomPresetSet takes its own reference to the name and releases the old one. Never throws.
@@ -223,7 +228,7 @@ index 3759d5d..a242fd5 100644
 +            if (handler == nullptr)
 +                return;
 +
-+            const auto name = handler->currentSoundName();
++            const auto name = handler->currentPresetName();
 +            if (name.empty())
 +                return;
 +
@@ -232,8 +237,9 @@ index 3759d5d..a242fd5 100644
 +            if (wanted == nullptr)
 +                return;
 +
-+            static std::mutex presetNameLock;   // keeps two refreshes from swapping the name at once
-+            std::lock_guard<std::mutex> guard (presetNameLock);
++            // JUCE changes the name from the message thread; refreshing from any other thread could race with that.
++            if (! MessageManager::getInstance()->isThisTheMessageThread())
++                return;
 +
 +            AUPreset held { -1, nullptr };
 +
@@ -264,7 +270,7 @@ index 3759d5d..a242fd5 100644
          ComponentResult err = MusicDeviceBase::SaveState (outData);
  
          if (err != noErr)
-@@ -723,6 +940,11 @@ ComponentResult SaveState (CFPropertyListRef* outData) override
+@@ -723,6 +946,11 @@ ComponentResult SaveState (CFPropertyListRef* outData) override
                  CFUniquePtr<CFStringRef> key (CFStringCreateWithCString (kCFAllocatorDefault, JUCE_STATE_DICTIONARY_KEY, kCFStringEncodingUTF8));
                  CFDictionarySetValue (dict, key.get(), ourState.get());
              }
